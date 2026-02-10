@@ -16,7 +16,7 @@ Note on test structure:
 import torch
 import pytest
 import nanochat.flash_attention as fa_module
-from nanochat.flash_attention import flash_attn, HAS_FA3
+from nanochat.flash_attention import flash_attn, HAS_FA3, HAS_PT_VARLEN
 from nanochat.engine import KVCache
 
 
@@ -246,6 +246,52 @@ class TestFA3VsSDPA:
         max_diff, mean_diff = assert_close(v_grad_fa3, v_grad_sdpa, "v_grad", atol=0.05, rtol=0.05)
         print(f"v_grad: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
+    def test_varlen_basic_causal(self):
+        """Variable-length (packed) causal attention."""
+        H, D = 4, 32
+        # Two sequences of different lengths packed together
+        seqlen_a, seqlen_b = 32, 48
+        total = seqlen_a + seqlen_b
+        q = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        cu_seqlens = torch.tensor([0, seqlen_a, total], device=self.DEVICE, dtype=torch.int32)
+        max_seqlen = seqlen_b
+
+        def run():
+            return flash_attn.flash_attn_varlen_func(
+                q, k, v, cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen,
+                causal=True, window_size=(-1, -1),
+            )
+
+        y_fa3, y_sdpa = run_both_impls(run)
+        max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "varlen_basic_causal")
+        print(f"varlen_basic_causal: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
+
+    def test_varlen_sliding_window(self):
+        """Variable-length attention with sliding window."""
+        H, D = 4, 32
+        window = 16
+        seqlen_a, seqlen_b = 32, 48
+        total = seqlen_a + seqlen_b
+        q = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        cu_seqlens = torch.tensor([0, seqlen_a, total], device=self.DEVICE, dtype=torch.int32)
+        max_seqlen = seqlen_b
+
+        def run():
+            return flash_attn.flash_attn_varlen_func(
+                q, k, v, cu_seqlens, cu_seqlens,
+                max_seqlen, max_seqlen,
+                causal=True, window_size=(window, 0),
+            )
+
+        y_fa3, y_sdpa = run_both_impls(run)
+        max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "varlen_sliding_window")
+        print(f"varlen_sliding_window: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
+
 
 # =============================================================================
 # SDPA-only tests (run on any device)
@@ -332,6 +378,29 @@ class TestSDPAOnly:
         assert cache.get_pos() == T_prefill + 1
         set_impl(None)
 
+    @pytest.mark.skipif(not HAS_PT_VARLEN, reason="Requires PyTorch nightly with varlen_attn")
+    def test_varlen_forward(self):
+        """Test varlen fallback via PyTorch varlen_attn."""
+        set_impl('sdpa')
+        H, D = 4, 32
+        seqlen_a, seqlen_b = 16, 24
+        total = seqlen_a + seqlen_b
+        q = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = torch.randn(total, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        cu_seqlens = torch.tensor([0, seqlen_a, total], device=self.DEVICE, dtype=torch.int32)
+        max_seqlen = seqlen_b
+
+        y = flash_attn.flash_attn_varlen_func(
+            q, k, v, cu_seqlens, cu_seqlens,
+            max_seqlen, max_seqlen,
+            causal=True,
+        )
+
+        assert y.shape == (total, H, D)
+        assert not torch.isnan(y).any(), "Output contains NaN"
+        set_impl(None)
+
 
 # =============================================================================
 # Override mechanism tests
@@ -366,6 +435,7 @@ if __name__ == "__main__":
         major, minor = torch.cuda.get_device_capability()
         print(f"Compute capability: {major}.{minor}")
     print(f"HAS_FA3: {HAS_FA3}")
+    print(f"HAS_PT_VARLEN: {HAS_PT_VARLEN}")
     print()
 
     pytest.main([__file__, "-v", "-s"])

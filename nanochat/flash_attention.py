@@ -12,6 +12,9 @@ Usage (drop-in replacement for FA3):
 
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
+
+    # Variable-length (packed) sequences
+    y = flash_attn.flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k, ...)
 """
 import torch
 import torch.nn.functional as F
@@ -40,6 +43,25 @@ def _load_flash_attention_3():
 
 _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
+
+
+def _load_varlen_attn():
+    """Try to load PyTorch's varlen_attn with window_size support (requires nightly PyTorch).
+
+    varlen_attn exists in stable PyTorch, but the window_size parameter
+    (needed for sliding window attention) is only available in nightly builds.
+    """
+    try:
+        import inspect
+        from torch.nn.attention.varlen import varlen_attn
+        if 'window_size' not in inspect.signature(varlen_attn).parameters:
+            return None
+        return varlen_attn
+    except ImportError:
+        return None
+
+_pt_varlen_attn = _load_varlen_attn()
+HAS_PT_VARLEN = _pt_varlen_attn is not None
 
 # Override for testing: set to 'fa3', 'sdpa', or None (auto)
 _override_impl = None
@@ -169,6 +191,49 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     return y_sdpa.transpose(1, 2)  # back to (B, T, H, D)
 
 
+def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k,
+                           max_seqlen_q, max_seqlen_k,
+                           causal=False, window_size=(-1, -1)):
+    """
+    Flash Attention for variable-length (packed) sequences.
+
+    Args:
+        q, k, v: Tensors of shape (total_tokens, H, D)
+        cu_seqlens_q: Cumulative sequence lengths for queries, shape (B+1,) int32
+        cu_seqlens_k: Cumulative sequence lengths for keys, shape (B+1,) int32
+        max_seqlen_q: Max query sequence length in batch
+        max_seqlen_k: Max key sequence length in batch
+        causal: Whether to use causal masking
+        window_size: (left, right) sliding window. -1 means unlimited.
+
+    Returns:
+        Output tensor of shape (total_tokens, H, D)
+    """
+    if _use_fa3():
+        return _fa3.flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k,
+            max_seqlen_q, max_seqlen_k,
+            causal=causal, window_size=window_size,
+        )
+
+    # PyTorch varlen_attn fallback
+    assert _pt_varlen_attn is not None, (
+        "flash_attn_varlen_func requires either FA3 (Hopper GPU) "
+        "or PyTorch nightly with torch.nn.attention.varlen"
+    )
+    # Translate causal bool into PyTorch's window_size convention:
+    # PyTorch: (-1, 0) = causal, (-1, -1) = full, (W, 0) = causal + sliding window
+    if causal:
+        pt_window = (window_size[0], 0)
+    else:
+        pt_window = window_size
+    return _pt_varlen_attn(
+        q, k, v, cu_seqlens_q, cu_seqlens_k,
+        max_seqlen_q, max_seqlen_k,
+        window_size=pt_window,
+    )
+
+
 # =============================================================================
 # Export: flash_attn module interface (drop-in replacement for FA3)
 # =============================================================================
@@ -176,4 +241,5 @@ from types import SimpleNamespace
 flash_attn = SimpleNamespace(
     flash_attn_func=flash_attn_func,
     flash_attn_with_kvcache=flash_attn_with_kvcache,
+    flash_attn_varlen_func=flash_attn_varlen_func,
 )
